@@ -38,12 +38,15 @@ the Studio, as a Worker (`worker/`):
   `GET /api/market-index` and searched in the browser (`src/utils/marketIndex.ts`): every word must
   appear in the name or game. It is maintained from a home connection by `scripts/market-index.ts`,
   and each run writes KV once:
+  - `npm run market-index -- crawl [--env beta] [--start 0]` fetches every background from Steam's
+    Market search action (`GET /market/actions?q=Search`, 100 per request, about 560 requests) and
+    merges them into the index. Steam removed `/market/search/render/` in November 2026;
   - `npm run market-index -- build [--env beta] [--source prod]` builds it from the Market pages
     already seeded in KV, plus one request for Steam's Market game list
     (`/market/appfilters/753`, every game with its item count);
   - `npm run market-index -- update [--env beta] [--max-requests 300] [--game <appid>]` compares
     a fresh game list with the counts stored in the index and fetches only new or changed games,
-    one request each (`category_753_Game[]=tag_app_<id>`). Run it weekly.
+    one request each (search filter `Game: ["app_<id>"]`). Run it weekly.
   Only public catalogs belong in KV; profile and screenshot data stay in the per-location cache.
 - Steam retries are shorter than upstream (fewer attempts, shorter backoff) to fit Worker time limits.
 - **Request headers differ from upstream.** From `wrangler dev` (October 2026), Steam answered the same

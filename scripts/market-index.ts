@@ -5,9 +5,14 @@
 // searches without asking Steam. Run from a home connection, which Steam usually allows; every run
 // writes the index to CATALOG_KV once.
 //
+//   npm run market-index -- crawl  [--env prod|beta] [--start 0] [--delay 4000] [--dry-run]
 //   npm run market-index -- build  [--env prod|beta] [--source prod|beta] [--dry-run]
 //   npm run market-index -- update [--env prod|beta] [--max-requests 300] [--delay 4000] [--game <appid> ...] [--dry-run]
 //
+// crawl:  fetches every background from Steam, 100 per request (about 560 requests), and merges
+//         them into the index (or starts one). Backgrounds no longer listed are kept. If Steam
+//         stops answering, what was fetched is still written and the log prints the --start to
+//         resume from. The game counts are only stored after a complete crawl.
 // build:  makes the index from the Market pages already in --source's CATALOG_KV (filled by
 //         npm run seed:market), plus one request for Steam's Market game list. No other Steam
 //         requests. --source defaults to --env.
@@ -17,7 +22,7 @@
 //         even if its count did not change. Nothing is written when nothing changed.
 
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { loadGameBackgrounds, loadMarketGames, type MarketBackground } from '../worker/market';
+import { loadBackgroundsChunk, loadGameBackgrounds, loadMarketGames, marketRequestLimit, type MarketBackground } from '../worker/market';
 import { appIdOf, marketIndexKey, type MarketIndex, type MarketIndexItem } from '../worker/marketIndex';
 import { errorText, parseEnv, sleep, withRetries, withTempFile, wranglerKv, type KvEnv } from './lib';
 
@@ -25,8 +30,8 @@ type CachedPage = { payload?: { items?: MarketBackground[] } };
 
 function parseArgs(argv: string[]) {
   const [command, ...rest] = argv;
-  if (command !== 'build' && command !== 'update') throw new Error('Usage: npm run market-index -- <build|update> [options]');
-  const options = { command, env: 'prod' as KvEnv, source: '' as KvEnv | '', maxRequests: 300, delayMs: 4000, games: [] as number[], dryRun: false };
+  if (command !== 'crawl' && command !== 'build' && command !== 'update') throw new Error('Usage: npm run market-index -- <crawl|build|update> [options]');
+  const options = { command, env: 'prod' as KvEnv, source: '' as KvEnv | '', start: 0, maxRequests: 300, delayMs: 4000, games: [] as number[], dryRun: false };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     const value = () => {
@@ -36,6 +41,7 @@ function parseArgs(argv: string[]) {
     };
     if (arg === '--env') options.env = parseEnv(value());
     else if (arg === '--source') options.source = parseEnv(value());
+    else if (arg === '--start') options.start = Number(value());
     else if (arg === '--max-requests') options.maxRequests = Number(value());
     else if (arg === '--delay') options.delayMs = Number(value());
     else if (arg === '--game') {
@@ -45,6 +51,7 @@ function parseArgs(argv: string[]) {
     } else if (arg === '--dry-run') options.dryRun = true;
     else throw new Error(`Unknown option: ${arg}`);
   }
+  if (!Number.isInteger(options.start) || options.start < 0) throw new Error('--start must be 0 or more.');
   if (!Number.isInteger(options.maxRequests) || options.maxRequests < 1) throw new Error('--max-requests must be a positive integer.');
   if (!Number.isFinite(options.delayMs) || options.delayMs < 0) throw new Error('--delay must be a number of milliseconds.');
   return { ...options, source: options.source || options.env };
@@ -106,6 +113,67 @@ function readPages(env: KvEnv, keys: string[]): Map<string, CachedPage> {
   }
   process.stdout.write('\n');
   return pages;
+}
+
+/** Adds new backgrounds to the index and refreshes changed ones. Returns the counts. */
+function mergeInto(index: MarketIndex, positions: Map<string, number>, backgrounds: MarketBackground[]) {
+  let added = 0;
+  let changed = 0;
+  for (const background of backgrounds) {
+    const item = toIndexItem(background);
+    if (!item) continue;
+    const position = positions.get(item[0]);
+    if (position === undefined) {
+      positions.set(item[0], index.items.length);
+      index.items.push(item);
+      added += 1;
+    } else if (JSON.stringify(index.items[position]) !== JSON.stringify(item)) {
+      index.items[position] = item;
+      changed += 1;
+    }
+  }
+  return { added, changed };
+}
+
+async function crawl(options: ReturnType<typeof parseArgs>) {
+  const games = await loadGames('Steam Market game list');
+  const index: MarketIndex = readIndex(options.env) ?? { version: 1, updatedAt: 0, games: {}, snapshot: {}, items: [] };
+  for (const [appid, game] of games) index.games[appid] = game.name;
+  const positions = new Map(index.items.map((item, position) => [item[0], position]));
+
+  let added = 0;
+  let changed = 0;
+  let total = Infinity;
+  let start = options.start;
+  let complete = false;
+  for (; start < total; start += marketRequestLimit) {
+    if (start > options.start && options.delayMs) await sleep(options.delayMs);
+    const label = `Backgrounds ${start + 1}-${start + marketRequestLimit}`;
+    const chunk = await withRetries(label, () => loadBackgroundsChunk(start, { maxAttempts: 1 }));
+    if (!chunk) {
+      console.error(`Stopping. Resume with: npm run market-index -- crawl --env ${options.env} --start ${start}`);
+      break;
+    }
+    total = chunk.totalCount;
+    const counts = mergeInto(index, positions, chunk.items);
+    added += counts.added;
+    changed += counts.changed;
+    console.log(`${label} of ${total}: ${chunk.items.length} backgrounds (${added} new, ${changed} updated so far)`);
+    if (chunk.resultCount === 0) {
+      complete = true;
+      break;
+    }
+  }
+  if (start >= total) complete = true;
+
+  if (complete) {
+    // Every game's backgrounds are now in the index, so update can compare against these counts.
+    for (const [appid, game] of games) index.snapshot[appid] = game.matches;
+  }
+  console.log(`${complete ? 'Crawl complete' : 'Crawl stopped'}: ${added} new and ${changed} updated backgrounds.`);
+  if (added === 0 && changed === 0 && !complete) return;
+  index.updatedAt = Date.now();
+  writeIndex(options.env, index, options.dryRun);
 }
 
 async function build(options: ReturnType<typeof parseArgs>) {
@@ -170,19 +238,9 @@ async function update(options: ReturnType<typeof parseArgs>) {
       console.error(`Stopping; the remaining games stay queued for the next run.`);
       break;
     }
-    for (const background of backgrounds) {
-      const item = toIndexItem(background);
-      if (!item) continue;
-      const position = positions.get(item[0]);
-      if (position === undefined) {
-        positions.set(item[0], index.items.length);
-        index.items.push(item);
-        added += 1;
-      } else if (JSON.stringify(index.items[position]) !== JSON.stringify(item)) {
-        index.items[position] = item;
-        changed += 1;
-      }
-    }
+    const counts = mergeInto(index, positions, backgrounds);
+    added += counts.added;
+    changed += counts.changed;
     index.snapshot[appid] = games.get(appid)!.matches;
     processed += 1;
     if (backgrounds.length) console.log(`${label}: ${backgrounds.length} backgrounds`);
@@ -198,7 +256,7 @@ async function update(options: ReturnType<typeof parseArgs>) {
 }
 
 const options = parseArgs(process.argv.slice(2));
-(options.command === 'build' ? build(options) : update(options)).catch((error) => {
+({ crawl, build, update }[options.command])(options).catch((error) => {
   console.error(errorText(error));
   process.exitCode = 1;
 });
